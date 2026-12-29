@@ -25,19 +25,17 @@ data class McpPreset(
 
 object ProviderPresets {
     val knownProviders: List<ProviderPreset> = listOf(
-        ProviderPreset("OpenAI", "https://api.openai.com/v1", ApiFormat.OPENAI_COMPATIBLE),
-        ProviderPreset("Anthropic", "https://api.anthropic.com/v1", ApiFormat.ANTHROPIC),
+        ProviderPreset("Meta", "https://api.meta.ai/v1", ApiFormat.OPENAI_COMPATIBLE),
         ProviderPreset(
             "Google Gemini",
             "https://generativelanguage.googleapis.com/v1beta/openai",
             ApiFormat.OPENAI_COMPATIBLE
         ),
-        ProviderPreset("Meta", "https://api.meta.ai/v1", ApiFormat.OPENAI_COMPATIBLE),
+        ProviderPreset("OpenAI", "https://api.openai.com/v1", ApiFormat.OPENAI_COMPATIBLE),
+        ProviderPreset("Anthropic Claude", "https://api.anthropic.com/v1", ApiFormat.ANTHROPIC),
         ProviderPreset("OpenRouter", "https://openrouter.ai/api/v1", ApiFormat.OPENAI_COMPATIBLE),
         ProviderPreset("Groq", "https://api.groq.com/openai/v1", ApiFormat.OPENAI_COMPATIBLE),
-        ProviderPreset("Mistral", "https://api.mistral.ai/v1", ApiFormat.OPENAI_COMPATIBLE),
-        ProviderPreset("DeepSeek", "https://api.deepseek.com/v1", ApiFormat.OPENAI_COMPATIBLE),
-        ProviderPreset("Custom OpenAI-compatible", "", ApiFormat.OPENAI_COMPATIBLE, isKnownProvider = false)
+        ProviderPreset("DeepSeek", "https://api.deepseek.com/v1", ApiFormat.OPENAI_COMPATIBLE)
     )
 
     val mcpPresets: List<McpPreset> = listOf(
@@ -80,8 +78,11 @@ object ProviderPresets {
         )
     )
 
-    fun findByName(name: String): ProviderPreset? =
-        knownProviders.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+    fun findByName(name: String): ProviderPreset? {
+        val trimmed = name.trim()
+        val normalized = if (trimmed.equals("Anthropic", ignoreCase = true)) "Anthropic Claude" else trimmed
+        return knownProviders.firstOrNull { it.name.equals(normalized, ignoreCase = true) }
+    }
 
     fun isKnownProviderName(name: String): Boolean {
         val preset = findByName(name)

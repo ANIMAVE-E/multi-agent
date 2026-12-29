@@ -82,17 +82,19 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
 
     private val client: OkHttpClient = (baseClient ?: OkHttpClient.Builder().build())
         .newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(90, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(32, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
-    private val pingClient: OkHttpClient = client.newBuilder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(25, TimeUnit.SECONDS)
+    private val pingClient: OkHttpClient = (baseClient ?: client)
+        .newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .callTimeout(22, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     fun isValidHttpUrl(rawUrl: String): Boolean {
@@ -126,9 +128,13 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
         }
 
         val format = ProviderPresets.inferApiFormat(agent.provider, base)
+        val modelsBase = base
+            .removeSuffix("/chat/completions")
+            .removeSuffix("/messages")
+            .trimEnd('/')
         val url = when (format) {
-            ApiFormat.GEMINI_NATIVE -> "$base/models?key=${agent.apiKey.trim()}"
-            else -> "$base/models"
+            ApiFormat.GEMINI_NATIVE -> "$modelsBase/models?key=${agent.apiKey.trim()}"
+            else -> "$modelsBase/models"
         }
 
         val start = System.currentTimeMillis()
@@ -393,10 +399,13 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
                     }
                     messagesArr.put(msgObj)
                 }
+                val useMaxCompletionTokens = modelId.trim().lowercase().let { m ->
+                    m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4") || m.startsWith("gpt-5")
+                }
                 JSONObject()
                     .put("model", modelId.trim())
                     .put("messages", messagesArr)
-                    .put("max_tokens", maxTokens)
+                    .put(if (useMaxCompletionTokens) "max_completion_tokens" else "max_tokens", maxTokens)
                     .apply {
                         if (tools.isNotEmpty()) {
                             val toolsArr = JSONArray()
@@ -569,6 +578,15 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
         if (targetModel.isEmpty()) {
             return ChatCompletionResult(false, error = "Select or type a model ID in Agent Settings.")
         }
+        val isLocalHost = base.contains("localhost", ignoreCase = true) ||
+            base.contains("127.0.0.1") ||
+            base.contains("10.0.2.2")
+        if (!isLocalHost && ProviderPresets.isKnownProviderName(agent.provider) && agent.apiKey.isBlank()) {
+            return ChatCompletionResult(
+                success = false,
+                error = "API key is missing for ${agent.provider}. Add it in Agent Settings."
+            )
+        }
         val format = ProviderPresets.inferApiFormat(agent.provider, base)
         val payload = buildPayloadForFormat(
             format = format,
@@ -582,18 +600,25 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
         )
         val start = System.currentTimeMillis()
 
-        return try {
-            val reqBuilder = when (format) {
-                ApiFormat.ANTHROPIC -> Request.Builder()
-                    .url("$base/messages")
-                    .post(payload.toString().toRequestBody(jsonMediaType))
-                ApiFormat.GEMINI_NATIVE -> Request.Builder()
-                    .url("$base/models/$targetModel:generateContent?key=${agent.apiKey.trim()}")
-                    .post(payload.toString().toRequestBody(jsonMediaType))
-                ApiFormat.OPENAI_COMPATIBLE -> Request.Builder()
-                    .url("$base/chat/completions")
-                    .post(payload.toString().toRequestBody(jsonMediaType))
+        val targetUrl = when (format) {
+            ApiFormat.ANTHROPIC -> if (base.endsWith("/messages")) base else "$base/messages"
+            ApiFormat.GEMINI_NATIVE -> {
+                if (base.contains(":generateContent")) {
+                    if (base.contains("key=")) base else "$base?key=${agent.apiKey.trim()}"
+                } else {
+                    "$base/models/$targetModel:generateContent?key=${agent.apiKey.trim()}"
+                }
             }
+            ApiFormat.OPENAI_COMPATIBLE -> {
+                if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+            }
+        }
+
+        return try {
+            val reqBuilder = Request.Builder()
+                .url(targetUrl)
+                .header("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(jsonMediaType))
             applyAuthHeaders(reqBuilder, format, agent.apiKey)
 
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
@@ -675,8 +700,40 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
         latency: Long,
         statusCode: Int
     ): ChatCompletionResult {
-        val root = JSONObject(raw)
-        return when (format) {
+        val trimmedRaw = raw.trim()
+        if (trimmedRaw.isEmpty()) {
+            return ChatCompletionResult(
+                success = false,
+                latencyMs = latency,
+                statusCode = statusCode,
+                error = "Endpoint returned an empty response body."
+            )
+        }
+
+        // Handle HTTP 200 SSE responses if provider streams even without stream=true
+        if (!trimmedRaw.startsWith("{") && trimmedRaw.lines().any { it.startsWith("data:") }) {
+            val sseText = extractSseCompletionText(trimmedRaw)
+            if (sseText.isNotBlank()) {
+                return ChatCompletionResult(
+                    success = true,
+                    content = sseText,
+                    latencyMs = latency,
+                    statusCode = statusCode
+                )
+            }
+        }
+
+        val root = JSONObject(trimmedRaw)
+        if (root.has("error") && !root.isNull("error")) {
+            return ChatCompletionResult(
+                success = false,
+                latencyMs = latency,
+                statusCode = statusCode,
+                error = extractErrorMessage(trimmedRaw, statusCode)
+            )
+        }
+
+        val parsed = when (format) {
             ApiFormat.ANTHROPIC -> {
                 val arr = root.optJSONArray("content")
                 val parsedToolCalls = mutableListOf<ToolCallRequest>()
@@ -752,9 +809,27 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
             }
             ApiFormat.OPENAI_COMPATIBLE -> {
                 val choices = root.optJSONArray("choices")
-                val msg = choices?.optJSONObject(0)?.optJSONObject("message")
+                val firstChoice = choices?.optJSONObject(0)
+                val msg = firstChoice?.optJSONObject("message")
                 val rawContent = msg?.opt("content")
-                val text = if (rawContent == null || rawContent == JSONObject.NULL) "" else rawContent.toString()
+                var text = when (rawContent) {
+                    null, JSONObject.NULL -> ""
+                    is String -> rawContent
+                    is JSONArray -> buildString {
+                        for (i in 0 until rawContent.length()) {
+                            val part = rawContent.opt(i)
+                            when (part) {
+                                is JSONObject -> append(part.optString("text").ifBlank { part.optString("content") })
+                                is String -> append(part)
+                            }
+                        }
+                    }
+                    else -> rawContent.toString()
+                }
+                if (text.isBlank()) {
+                    text = msg?.optString("reasoning_content").orEmpty()
+                        .ifBlank { firstChoice?.optString("text").orEmpty() }
+                }
                 val parsedToolCalls = mutableListOf<ToolCallRequest>()
                 val tcArr = msg?.optJSONArray("tool_calls")
                 if (tcArr != null) {
@@ -785,7 +860,34 @@ class EndpointClient(baseClient: OkHttpClient? = null) {
                 )
             }
         }
+        return if (parsed.content.isBlank() && parsed.toolCalls.isEmpty()) {
+            ChatCompletionResult(
+                success = false,
+                latencyMs = latency,
+                statusCode = statusCode,
+                error = "Endpoint returned an empty reply."
+            )
+        } else {
+            parsed
+        }
     }
+
+    private fun extractSseCompletionText(raw: String): String = buildString {
+        raw.lines().forEach { line ->
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("data:")) return@forEach
+            val payload = trimmed.removePrefix("data:").trim()
+            if (payload == "[DONE]" || !payload.startsWith("{")) return@forEach
+            runCatching {
+                val obj = JSONObject(payload)
+                val choice0 = obj.optJSONArray("choices")?.optJSONObject(0)
+                val deltaContent = choice0?.optJSONObject("delta")?.optString("content").orEmpty()
+                val msgContent = choice0?.optJSONObject("message")?.optString("content").orEmpty()
+                val anthropicDelta = obj.optJSONObject("delta")?.optString("text").orEmpty()
+                append(deltaContent.ifEmpty { msgContent.ifEmpty { anthropicDelta } })
+            }
+        }
+    }.trim()
 
     suspend fun testMcpServer(server: McpServerEntity): McpTestResult = withContext(Dispatchers.IO) {
         val targetUrl = if (server.transport == "STDIO_BRIDGE" && server.bridgeUrl.isNotBlank()) {

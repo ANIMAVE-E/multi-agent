@@ -70,7 +70,77 @@ class MultiAgentRepository(
     suspend fun setActiveThreadId(id: String?) = prefs.setActiveThreadId(id)
     suspend fun setActiveAgentId(id: String) = prefs.setActiveAgentId(id)
 
-    suspend fun saveAgent(agent: AgentEntity) = db.agentDao().upsert(agent)
+    suspend fun saveAgent(agent: AgentEntity) {
+        db.agentDao().upsert(agent)
+        val modelId = agent.selectedModel.trim()
+        if (modelId.isNotBlank()) {
+            val existing = db.modelEntryDao().getByAgent(agent.id).firstOrNull { it.modelId == modelId }
+            if (existing == null) {
+                val (cat, desc, vision) = com.example.data.network.ProviderPresets.categorizeModel(modelId)
+                db.modelEntryDao().upsert(
+                    ModelEntryEntity(
+                        agentId = agent.id,
+                        modelId = modelId,
+                        category = cat,
+                        description = desc.ifBlank { "Saved model" },
+                        supportsVision = vision,
+                        pinnedInPicker = true
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun selectModelForAgent(agentId: String, modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        db.agentDao().updateSelectedModel(agentId, clean)
+        val existing = db.modelEntryDao().getByAgent(agentId).firstOrNull { it.modelId == clean }
+        if (existing == null) {
+            val (cat, desc, vision) = com.example.data.network.ProviderPresets.categorizeModel(clean)
+            db.modelEntryDao().upsert(
+                ModelEntryEntity(
+                    agentId = agentId,
+                    modelId = clean,
+                    category = cat,
+                    description = desc,
+                    supportsVision = vision,
+                    pinnedInPicker = true
+                )
+            )
+        }
+    }
+
+    suspend fun addManualModel(agentId: String, modelId: String, pinInPicker: Boolean = true) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        val existing = db.modelEntryDao().getByAgent(agentId).firstOrNull { it.modelId == clean }
+        if (existing != null) {
+            if (existing.pinnedInPicker != pinInPicker) {
+                db.modelEntryDao().setPinned(agentId, clean, pinInPicker)
+            }
+        } else {
+            val (cat, desc, vision) = com.example.data.network.ProviderPresets.categorizeModel(clean)
+            db.modelEntryDao().upsert(
+                ModelEntryEntity(
+                    agentId = agentId,
+                    modelId = clean,
+                    category = cat,
+                    description = desc,
+                    supportsVision = vision,
+                    pinnedInPicker = pinInPicker
+                )
+            )
+        }
+        val agent = db.agentDao().getById(agentId)
+        if (agent != null && agent.selectedModel.isBlank()) {
+            db.agentDao().updateSelectedModel(agentId, clean)
+        }
+    }
+
+    suspend fun toggleModelPinned(agentId: String, modelId: String, pinned: Boolean) {
+        db.modelEntryDao().setPinned(agentId, modelId, pinned)
+    }
 
     suspend fun addEmployee(name: String, role: String = "Employee"): AgentEntity {
         val current = db.agentDao().getAll()
@@ -91,7 +161,12 @@ class MultiAgentRepository(
         return entity
     }
 
-    suspend fun deleteAgent(agentId: String) = db.agentDao().deleteById(agentId)
+    suspend fun deleteAgent(agentId: String): Boolean {
+        val existing = db.agentDao().getById(agentId) ?: return false
+        if (agentId == "main-agent" || existing.isLeader) return false
+        db.agentDao().deleteById(agentId)
+        return true
+    }
 
     suspend fun createNewThread(targetAgentId: String, initialTitle: String = "New chat"): ChatThreadEntity {
         val now = System.currentTimeMillis()
@@ -121,7 +196,8 @@ class MultiAgentRepository(
                         testStatus = prev.testStatus,
                         latencyMs = prev.latencyMs,
                         errorCode = prev.errorCode,
-                        lastTestedAt = prev.lastTestedAt
+                        lastTestedAt = prev.lastTestedAt,
+                        pinnedInPicker = prev.pinnedInPicker
                     )
                 } else fresh
             }
@@ -432,14 +508,11 @@ class MultiAgentRepository(
             leaderName = leaderName
         ).toMutableList()
 
-        val toolsToOffer = if (activeAgent.isLeader && configuredEmployees.isNotEmpty()) {
-            mainAgentTools()
-        } else emptyList()
-
+        // Match web backend: send standard {model, messages, max_tokens} payload without forcing tool schemas
+        // that cause HTTP 400 / stalls on non-tool models (Meta, free OpenRouter, Gemini OpenAI compat, etc.).
         val primaryRes = client.sendChatCompletion(
             agent = activeAgent,
-            turns = turns,
-            tools = toolsToOffer
+            turns = turns
         )
         val callTime = System.currentTimeMillis()
         db.telemetryDao().insert(
@@ -647,8 +720,7 @@ class MultiAgentRepository(
 
                 val nextRes = client.sendChatCompletion(
                     agent = activeAgent,
-                    turns = turns,
-                    tools = toolsToOffer
+                    turns = turns
                 )
                 val stepTime = System.currentTimeMillis()
                 db.telemetryDao().insert(
@@ -709,6 +781,22 @@ class MultiAgentRepository(
         db.chatDao().insertMessage(replyMsg)
         db.chatDao().upsertThread(thread.copy(title = updatedTitle, updatedAt = replyMsg.createdAt))
         return SendMessageOutcome(userMsg, replyMsg)
+    }
+
+    suspend fun recordErrorMessage(threadId: String, agent: AgentEntity?, message: String) {
+        val now = System.currentTimeMillis()
+        db.chatDao().insertMessage(
+            ChatMessageEntity(
+                id = UUID.randomUUID().toString(),
+                threadId = threadId,
+                senderType = "ERROR",
+                agentId = agent?.id,
+                agentLabel = agent?.role ?: "Agent",
+                modelId = agent?.selectedModel?.ifBlank { "not configured" } ?: "not configured",
+                content = message.ifBlank { "Request timed out or failed." },
+                createdAt = now
+            )
+        )
     }
 
     private data class DirectEmployeeOutcome(
