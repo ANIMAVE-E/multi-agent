@@ -33,8 +33,10 @@ Targeted Retry-Fix Loop. Interactive version: `docs/architecture.html`.
   GitHub connect/clone/push from the app.
 - In-app OTA updates.
 
-Screenshots are in `docs/screenshots/` as `.png.b64`
-(`base64 -d file.png.b64 > file.png`).
+<p>
+  <img src="docs/screenshots/app-chat.png" alt="App chat" width="300">
+  <img src="docs/screenshots/app-agents.png" alt="App agents" width="300">
+</p>
 
 ## Build
 
@@ -49,3 +51,7 @@ Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 Web and app are maintained as two repos: this one for Android,
 [multi-agent-prototype](https://github.com/ANIMAVE-E/multi-agent-prototype)
 for web.
+
+## License
+
+[MIT](LICENSE)
