@@ -1,11 +1,11 @@
-# Multi Agent — Android
+# Multi Agent Android
 
 Native Kotlin / Jetpack Compose Android app for the Multi Agent workspace:
 one **Main Agent (Leader)** plus **Employee** agents, each with its own
 provider, API key, model, effort, role/persona and chatbot link. Fully
 native — no WebView. Keys stay on your device, masked, never logged.
 
-**Web version (Multi Agent — Web):** https://github.com/ANIMAVE-E/multi-agent-prototype
+**Web version (Multi Agent Web):** https://github.com/ANIMAVE-E/multi-agent-prototype
 
 This repository is the **Android** app only. The web version lives in its
 own repository above.
