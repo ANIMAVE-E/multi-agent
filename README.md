@@ -36,8 +36,11 @@ Targeted Retry-Fix Loop. Interactive version: `docs/architecture.html`.
   GitHub connect/clone/push from the app.
 - In-app OTA updates.
 
-Screenshots are in `docs/screenshots/` as `.png.b64`
-(`base64 -d file.png.b64 > file.png`).
+## Screenshots
+
+| Chat | Agents |
+|---|---|
+| ![Multi Agent Android chat](docs/screenshots/app-chat.png) | ![Agents](docs/screenshots/app-agents.png) |
 
 ## Build
 
