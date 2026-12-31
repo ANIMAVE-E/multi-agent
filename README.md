@@ -1,11 +1,14 @@
-# Multi Agent — Android App
+# Multi Agent — Android
 
 Native Kotlin / Jetpack Compose Android app for the Multi Agent workspace:
 one **Main Agent (Leader)** plus **Employee** agents, each with its own
 provider, API key, model, effort, role/persona and chatbot link. Fully
 native — no WebView. Keys stay on your device, masked, never logged.
 
-**Web version:** https://github.com/ANIMAVE-E/multi-agent-prototype
+**Web version (Multi Agent — Web):** https://github.com/ANIMAVE-E/multi-agent-prototype
+
+This repository is the **Android** app only. The web version lives in its
+own repository above.
 **Live web demo:** https://multi-agent-prototype.vercel.app/
 
 Current version: **v1.9.0** (versionCode 54).
@@ -33,10 +36,8 @@ Targeted Retry-Fix Loop. Interactive version: `docs/architecture.html`.
   GitHub connect/clone/push from the app.
 - In-app OTA updates.
 
-<p>
-  <img src="docs/screenshots/app-chat.png" alt="App chat" width="300">
-  <img src="docs/screenshots/app-agents.png" alt="App agents" width="300">
-</p>
+Screenshots are in `docs/screenshots/` as `.png.b64`
+(`base64 -d file.png.b64 > file.png`).
 
 ## Build
 
@@ -51,7 +52,3 @@ Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 Web and app are maintained as two repos: this one for Android,
 [multi-agent-prototype](https://github.com/ANIMAVE-E/multi-agent-prototype)
 for web.
-
-## License
-
-[MIT](LICENSE)
