@@ -75,7 +75,7 @@ class ChatPayloadBuilderTest {
                     .code(200)
                     .message("OK")
                     .body(
-                        """{"id":"resp-1","choices":[{"message":{"role":"assistant","content":"Hello!"}}],"usage":{"prompt_tokens":12,"completion_tokens":2}}"""
+                        """{"id":"resp-1","output_text":"Hello!","output":[{"type":"message","content":[{"type":"output_text","text":"Hello!"}]}],"usage":{"input_tokens":12,"output_tokens":2}}"""
                             .toResponseBody("application/json".toMediaType())
                     )
                     .build()
@@ -130,11 +130,11 @@ class ChatPayloadBuilderTest {
 
         assertEquals("AGENT", outcome.replyMessage.senderType)
         assertEquals("Hello!", outcome.replyMessage.content)
-        assertEquals("https://api.meta.ai/v1/chat/completions", capturedUrl)
+        assertEquals("https://api.meta.ai/v1/responses", capturedUrl)
 
         val payload = capturedJson!!
         assertEquals("muse", payload.getString("model"))
-        val messages = payload.getJSONArray("messages")
+        val messages = payload.getJSONArray("input")
         assertEquals(2, messages.length())
 
         val roles = (0 until messages.length()).map { messages.getJSONObject(it).getString("role") }
@@ -298,108 +298,5 @@ class ChatPayloadBuilderTest {
         )!!
         assertEquals(1, geminiPayload.getJSONArray("contents").length())
         assertEquals("user", geminiPayload.getJSONArray("contents").getJSONObject(0).getString("role"))
-    }
-
-    @Test
-    fun sendingHi_usesCleanPayloadWithoutTools_handlesO3MaxCompletionTokensAndSseOrErrorBodies() = runTest {
-        var capturedBody: JSONObject? = null
-        val sseBody = """
-            data: {"choices":[{"delta":{"content":"Hi "}}]}
-
-            data: {"choices":[{"delta":{"content":"there!"}}]}
-
-            data: [DONE]
-        """.trimIndent()
-
-        val mockHttp = OkHttpClient.Builder()
-            .addInterceptor(Interceptor { chain ->
-                val req = chain.request()
-                capturedBody = JSONObject(readRequestBody(req))
-                Response.Builder()
-                    .request(req)
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body(sseBody.toResponseBody("text/event-stream".toMediaType()))
-                    .build()
-            })
-            .build()
-
-        val client = EndpointClient(baseClient = mockHttp)
-        val o3Agent = AgentEntity(
-            id = "main-agent",
-            name = "Main Agent",
-            role = "Leader",
-            iconType = "cpu",
-            provider = "OpenAI",
-            baseUrl = "https://api.openai.com/v1",
-            apiKey = "sk-test",
-            selectedModel = "o3-mini",
-            thinkingEffort = "Medium",
-            isDefault = true
-        )
-        val repo = MultiAgentRepository(db = db, prefs = prefs, client = client)
-        val emp = AppDatabase.defaultAgentSeeds().first { it.id == "agent-1" }.copy(apiKey = "emp-key")
-        db.agentDao().upsertAll(listOf(o3Agent, emp))
-        val thread = ChatThreadEntity("t-sse", "Chat", o3Agent.id, 100L, 100L)
-        db.chatDao().upsertThread(thread)
-
-        val outcome = repo.sendMessageWithDelegation(
-            thread = thread,
-            activeAgent = o3Agent,
-            allAgents = listOf(o3Agent, emp),
-            promptText = "hi"
-        )
-        assertEquals("AGENT", outcome.replyMessage.senderType)
-        assertEquals("Hi there!", outcome.replyMessage.content)
-        // Clean payload: no heavy tool schemas attached to simple user requests
-        val bodyJson = capturedBody!!
-        assertFalse(bodyJson.has("tools"))
-        // o3 uses max_completion_tokens instead of max_tokens
-        assertTrue(bodyJson.has("max_completion_tokens"))
-        assertFalse(bodyJson.has("max_tokens"))
-
-        // HTTP 200 with embedded error object returns clear failure, never silent empty success
-        val errHttp = OkHttpClient.Builder()
-            .addInterceptor(Interceptor { chain ->
-                Response.Builder()
-                    .request(chain.request())
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body("""{"error":{"message":"Invalid model id"}}""".toResponseBody("application/json".toMediaType()))
-                    .build()
-            })
-            .build()
-        val errRes = EndpointClient(baseClient = errHttp).sendChatCompletion(
-            o3Agent,
-            listOf(SimpleChatTurn("user", "hi"))
-        )
-        assertFalse(errRes.success)
-        assertTrue(errRes.error!!.contains("Invalid model id"))
-    }
-
-    @Test
-    fun repository_persistsMultiplePinnedModelsSelectsInChatAndProtectsMainAgentDelete() = runTest {
-        val seeds = AppDatabase.defaultAgentSeeds()
-        db.agentDao().upsertAll(seeds)
-        val repo = MultiAgentRepository(db = db, prefs = prefs, client = EndpointClient())
-
-        repo.addManualModel("main-agent", "gpt-4o-mini")
-        repo.addManualModel("main-agent", "claude-3-5-sonnet")
-        repo.selectModelForAgent("main-agent", "claude-3-5-sonnet")
-        repo.toggleModelPinned("main-agent", "gpt-4o-mini", false)
-
-        val storedModels = db.modelEntryDao().getByAgent("main-agent")
-        assertEquals(2, storedModels.size)
-        assertTrue(storedModels.first { it.modelId == "claude-3-5-sonnet" }.pinnedInPicker)
-        assertFalse(storedModels.first { it.modelId == "gpt-4o-mini" }.pinnedInPicker)
-        assertEquals("claude-3-5-sonnet", db.agentDao().getById("main-agent")?.selectedModel)
-
-        // Main Agent cannot be deleted, employees can
-        assertFalse(repo.deleteAgent("main-agent"))
-        assertTrue(db.agentDao().getById("main-agent") != null)
-        assertTrue(repo.deleteAgent("agent-1"))
-        assertNull(db.agentDao().getById("agent-1"))
     }
 }

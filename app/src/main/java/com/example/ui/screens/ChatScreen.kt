@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import android.view.MotionEvent
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +29,9 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -47,6 +53,9 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.OpenInFull
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
@@ -58,6 +67,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -93,7 +105,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material.icons.outlined.Label
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.TextFields
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import com.example.data.repository.MermaidDiagram
+import com.example.ui.theme.SpaceGroteskFontFamily
 import com.example.R
 import com.example.data.local.AgentEntity
 import com.example.data.local.ChatMessageEntity
@@ -123,7 +150,7 @@ internal fun computeTopPickerModels(
     val current = agent.selectedModel.trim()
 
     // 1. User-pinned multi-models
-    agentModels.filter { it.pinnedInPicker }
+    agentModels.filter { it.inPicker }
         .sortedWith(compareBy({ it.modelId != current }, { it.testStatus != "WORKING" }, { it.latencyMs ?: Long.MAX_VALUE }))
         .forEach { ordered.putIfAbsent(it.modelId, it) }
 
@@ -142,7 +169,141 @@ internal fun computeTopPickerModels(
     // 4. Remaining cached models
     agentModels.forEach { ordered.putIfAbsent(it.modelId, it) }
 
-    return ordered.values.take(4)
+    // ALL user-selected (pinned) models must show; top-4 only fills when fewer pinned.
+    val pinnedCount = agentModels.count { it.inPicker }
+    return ordered.values.take(maxOf(4, pinnedCount))
+}
+
+/** Real context usage for the send ring: latest prompt tokens if the provider
+ * reported them, else a chars/4 estimate of the thread + draft. Window size
+ * is estimated from the model name. Returns 0f..1f. */
+internal fun contextUsageFraction(messages: List<ChatMessageEntity>, draft: String, modelId: String): Float {
+    val window = when {
+        modelId.contains("1m", true) || modelId.contains("gemini", true) -> 1_000_000
+        modelId.contains("claude", true) -> 200_000
+        else -> 128_000
+    }
+    val reported = messages.lastOrNull { it.promptTokens > 0 }?.promptTokens ?: 0
+    val estimated = (messages.sumOf { it.content.length } + draft.length) / 4
+    val used = maxOf(reported, estimated)
+    return (used.toFloat() / window.toFloat()).coerceIn(0f, 1f)
+}
+
+
+internal data class CodeBlock(val language: String, val code: String)
+
+/** Extract fenced code blocks from a chat reply. Tolerates no newline after
+ * the fence language and an unclosed final fence (common model output).
+ * Falls back to raw unfenced HTML / React component code so a web page
+ * reply always becomes a preview card. */
+internal fun extractCodeBlocks(content: String): List<CodeBlock> {
+    val regex = Regex("(?s)```([A-Za-z0-9+#.-]*)[ \\t]*\\n?(.*?)(?:```|\\z)")
+    val fenced = regex.findAll(content).map { CodeBlock(it.groupValues[1].lowercase(), it.groupValues[2].trim()) }
+        .filter { it.code.isNotBlank() && it.language !in setOf("mermaid", "mmd") }.toList()
+    if (fenced.isNotEmpty()) return fenced
+    val raw = rawWebCode(content) ?: return emptyList()
+    return listOf(raw)
+}
+
+/** Raw (unfenced) web page code in a reply, or null. */
+internal fun rawWebCode(content: String): CodeBlock? {
+    val lower = content.lowercase()
+    val htmlIdx = listOf("<!doctype html", "<html").map { lower.indexOf(it) }.filter { it >= 0 }.minOrNull()
+    if (htmlIdx != null) return CodeBlock("html", content.substring(htmlIdx).trim())
+    val looksReact = (lower.contains("export default") || lower.contains("function app") ||
+        lower.contains("const app") || lower.contains("return (") || lower.contains("return <")) &&
+        Regex("<(div|main|section|header|h1|button)[\\s>]").containsMatchIn(content)
+    if (looksReact) {
+        val start = listOf("import ", "export ", "function ", "const ", "class ").map { lower.indexOf(it) }
+            .filter { it >= 0 }.minOrNull() ?: 0
+        return CodeBlock("jsx", content.substring(start).trim())
+    }
+    return null
+}
+
+internal fun stripCodeBlocks(content: String): String {
+    val stripped = content.replace(Regex("(?s)```[A-Za-z0-9+#.-]*[ \\t]*\\n?.*?(?:```|\\z)"), "").trim()
+    if (stripped != content.trim()) return stripped
+    // Raw unfenced page code: keep only prose before the code starts.
+    val raw = rawWebCode(content) ?: return content
+    val idx = content.indexOf(raw.code.take(40))
+    return if (idx > 0) content.substring(0, idx).trim() else ""
+}
+
+/** Build a real, renderable HTML document for the preview card.
+ * HTML passes through (fragment wrapped). React/JSX is converted to
+ * equivalent HTML (className->class, expressions resolved to their string
+ * literals, style objects dropped) so the page actually renders with its
+ * layout/text/buttons instead of a text-only approximation. */
+internal fun buildPreviewHtml(block: CodeBlock): String {
+    val code = block.code.trim()
+    val lang = block.language.lowercase()
+    val isHtml = lang in setOf("html", "htm", "") && (code.contains("<html", true) || code.contains("<!doctype", true) ||
+        Regex("<(div|main|section|header|body|h1|p|button)[\\s>]").containsMatchIn(code))
+    val bodyHtml: String = when {
+        code.contains("<html", true) || code.contains("<!doctype", true) -> return code
+        isHtml -> code
+        lang in setOf("jsx", "tsx", "react", "js", "javascript", "ts", "typescript") -> jsxToHtml(code)
+        lang == "css" -> "<style>$code</style><div class=\"preview-sample\"><h1>Preview</h1><p>Styled sample text.</p><button>Button</button></div>"
+        else -> return ""
+    }
+    if (bodyHtml.isBlank()) return ""
+    return """<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;color:#14141c;background:#fff;line-height:1.5}
+img{max-width:100%}button{cursor:pointer;font:inherit}a{color:#5b4bdb}
+input,textarea,select{font:inherit;padding:10px 12px;border:1px solid #d8d8e4;border-radius:10px}
+</style></head><body>$bodyHtml</body></html>"""
+}
+
+internal fun jsxToHtml(code: String): String {
+    var jsx = code
+    // Take the returned JSX if present.
+    val retIdx = Regex("return\\s*\\(?").find(jsx)?.range?.last
+    if (retIdx != null) jsx = jsx.substring(retIdx + 1)
+    val firstTag = jsx.indexOf('<')
+    if (firstTag < 0) return ""
+    jsx = jsx.substring(firstTag)
+    // Cut trailing JS after the JSX root closes / export statements.
+    jsx = jsx.replace(Regex("(?s)\\n\\s*(export\\s+default|export\\s+const|const\\s+\\w+\\s*=|function\\s+\\w+\\s*\\().*"), "")
+    jsx = jsx.trim().removeSuffix(");").removeSuffix(")").trim()
+    // Fragments
+    jsx = jsx.replace(Regex("</?\\s*>"), "")
+    // Attributes: className/htmlFor, drop event handlers and style objects, resolve simple expressions
+    jsx = jsx.replace("className=", "class=").replace("htmlFor=", "for=")
+    jsx = jsx.replace(Regex("\\son\\w+\\s*=\\s*\\{[^}]*\\}"), "")
+    jsx = jsx.replace(Regex("\\sstyle\\s*=\\s*\\{\\{[^}]*\\}\\}"), "")
+    jsx = jsx.replace(Regex("\\sstyle\\s*=\\s*\\{[^}]*\\}"), "")
+    jsx = jsx.replace(Regex("=\\{\\s*[\"']([^\"']*)[\"']\\s*\\}"), "=\"$1\"")
+    jsx = jsx.replace(Regex("=\\{[^}]*\\}"), "")
+    // Text expressions: {'text'} / {"text"} keep text; {variable} and {items.map(...)} drop
+    jsx = jsx.replace(Regex("\\{\\s*[\"']([^\"']*)[\"']\\s*\\}"), "$1")
+    jsx = jsx.replace(Regex("(?s)\\{[^{}]*\\.map\\s*\\(.*"), "")
+    jsx = jsx.replace(Regex("\\{[^}]*\\}"), "")
+    // Capitalised component tags -> div, keep inner content
+    jsx = jsx.replace(Regex("<([A-Z][A-Za-z0-9]*)(\\s[^>]*)?>"), "<div>")
+    jsx = jsx.replace(Regex("</[A-Z][A-Za-z0-9]*>"), "</div>")
+    // Self-closing non-void tags
+    jsx = jsx.replace(Regex("<(div|span|p|button|a|li|section|main|header|footer|h[1-6])(\\s[^>]*)?/>"), "<$1$2></$1>")
+    return jsx.trim()
+}
+
+/** Native preview lines from React/HTML code: visible text only, no WebView. */
+internal fun previewLinesFromCode(code: String): List<Pair<String, String>> {
+    val out = mutableListOf<Pair<String, String>>()
+    val tagRegex = Regex("(?is)<(h1|h2|h3|p|button|a|span|li|title)[^>]*>(.*?)</\\1>")
+    tagRegex.findAll(code).forEach { m ->
+        val text = m.groupValues[2].replace(Regex("(?s)<[^>]+>"), " ")
+            .replace(Regex("\\{[^}]*\\}"), " ").replace(Regex("\\s+"), " ").trim()
+        if (text.isNotBlank()) out.add(m.groupValues[1].lowercase() to text)
+    }
+    if (out.isEmpty()) {
+        // Fallback: quoted strings that look like visible copy.
+        Regex("[\"']([A-Z][A-Za-z0-9 ,.!?'-]{2,60})[\"']").findAll(code).take(6)
+            .forEach { out.add("p" to it.groupValues[1]) }
+    }
+    return out.distinctBy { it.second }.take(14)
 }
 
 @Composable
@@ -158,8 +319,11 @@ fun ChatScreen(
     onOpenCall: () -> Unit,
     onSelectAgent: (String) -> Unit,
     onSelectModel: (agentId: String, modelId: String) -> Unit = { _, _ -> },
+    onSelectEffort: (agentId: String, effort: String) -> Unit = { _, _ -> },
     onOpenAgentSettings: (String) -> Unit,
-    onSendMessage: (text: String, attachmentName: String?, attachmentMime: String?) -> Unit
+    onSendMessage: (text: String, attachmentName: String?, attachmentMime: String?) -> Unit,
+    onOpenGithub: () -> Unit = {},
+    onStopRun: () -> Unit = {}
 ) {
     val semantic = MultiAgentThemeTokens.semantic
     val context = LocalContext.current
@@ -304,10 +468,23 @@ fun ChatScreen(
                         .navigationBarsPadding()
                         .padding(bottom = 2.dp)
                 ) {
+                    Column {
+                    if (isSending) {
+                        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.Center) {
+                            Surface(onClick = onStopRun, shape = RoundedCornerShape(999.dp),
+                                color = semantic.cardContainer, border = BorderStroke(1.dp, semantic.borderSubtle),
+                                modifier = Modifier.testTag("chat_stop_pill")) {
+                                Text("Working…  ■ Stop", Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    color = semantic.textPrimary, fontSize = 12.sp)
+                            }
+                        }
+                    }
                     ComposerWithOverlaidShelf(
                         agents = agents,
                         activeAgent = activeAgent,
                         pickerModels = pickerModels,
+                        contextFraction = contextUsageFraction(messages, inputText, activeAgent?.selectedModel ?: ""),
                         inputText = inputText,
                         onInputChange = { inputText = it },
                         attachedName = attachedName,
@@ -327,7 +504,12 @@ fun ChatScreen(
                                 onSelectModel(agentId, modelId)
                             }
                         },
+                        onSelectEffort = { effort ->
+                            val agentId = activeAgent?.id
+                            if (agentId != null) onSelectEffort(agentId, effort)
+                        },
                         onOpenDrawer = onOpenDrawer,
+                        onOpenGithub = onOpenGithub,
                         onAttachClick = { documentPicker.launch(arrayOf("*/*")) },
                         onMicClick = onOpenCall,
                         onSend = {
@@ -340,6 +522,7 @@ fun ChatScreen(
                             }
                         }
                     )
+                    }
                 }
             }
         }
@@ -351,6 +534,7 @@ private fun ComposerWithOverlaidShelf(
     agents: List<AgentEntity>,
     activeAgent: AgentEntity?,
     pickerModels: List<ModelEntryEntity>,
+    contextFraction: Float = 0f,
     inputText: String,
     onInputChange: (String) -> Unit,
     attachedName: String?,
@@ -362,10 +546,12 @@ private fun ComposerWithOverlaidShelf(
     onToggleModelMenu: (Boolean) -> Unit,
     onSelectAgent: (String) -> Unit,
     onSelectModel: (String) -> Unit,
+    onSelectEffort: (String) -> Unit = {},
     onOpenDrawer: () -> Unit,
     onAttachClick: () -> Unit,
     onMicClick: () -> Unit,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    onOpenGithub: () -> Unit = {}
 ) {
     val semantic = MultiAgentThemeTokens.semantic
     val overlap = 16.dp // exact web .as-shelf margin-top: -16px
@@ -526,6 +712,17 @@ private fun ComposerWithOverlaidShelf(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
+                        // GitHub chip (official Octocat mark + label, web parity) -> VM/GitHub clone
+                        Row(
+                            modifier = Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp))
+                                .clickable { onOpenGithub() }.padding(horizontal = 4.dp)
+                                .testTag("chat_github_chip"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GithubOctocatIcon(tint = semantic.shelfText, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("GitHub", color = semantic.shelfText, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
 
                     // Right: In-Chat Model Picker (CPU chip + model name / "Add API") — ALWAYS stays in Chat
@@ -572,6 +769,7 @@ private fun ComposerWithOverlaidShelf(
                             border = BorderStroke(1.dp, semantic.menuBorder),
                             modifier = Modifier
                                 .widthIn(min = 216.dp, max = 256.dp)
+                                .heightIn(max = 380.dp)
                                 .testTag("chat_model_picker_menu")
                         ) {
                             if (pickerModels.isEmpty()) {
@@ -597,7 +795,7 @@ private fun ComposerWithOverlaidShelf(
                                     onClick = { onToggleModelMenu(false) }
                                 )
                             } else {
-                                pickerModels.take(4).forEach { modelEntry ->
+                                pickerModels.forEach { modelEntry ->
                                     val isSelected = modelEntry.modelId == activeAgent?.selectedModel
                                     DropdownMenuItem(
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
@@ -661,6 +859,36 @@ private fun ComposerWithOverlaidShelf(
                                         }
                                     )
                                 }
+                            }
+                            // Thinking effort white slider (Low/Medium/High/Max), synced with Settings
+                            HorizontalDivider(color = semantic.borderSubtle, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp).testTag("chat_effort_slider")) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Thinking effort", style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), color = semantic.textPrimary)
+                                    Text(activeAgent?.thinkingEffort ?: "Low", style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp), color = semantic.textSecondary)
+                                }
+                                val effortLevels = listOf("Low", "Medium", "High", "Max")
+                                val effortIndex = effortLevels.indexOfFirst { it.equals(activeAgent?.thinkingEffort, true) }.coerceAtLeast(0)
+                                Slider(
+                                    value = effortIndex.toFloat(),
+                                    onValueChange = { onSelectEffort(effortLevels[it.toInt().coerceIn(0, 3)]) },
+                                    valueRange = 0f..3f,
+                                    steps = 2,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Color.White,
+                                        activeTrackColor = Color.White,
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.28f),
+                                        activeTickColor = Color.Black.copy(alpha = 0.55f),
+                                        inactiveTickColor = Color.White.copy(alpha = 0.7f)
+                                    ),
+                                    modifier = Modifier.fillMaxWidth().height(32.dp)
+                                )
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    effortLevels.forEach { lvl ->
+                                        Text(lvl, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = if (lvl.equals(activeAgent?.thinkingEffort, true)) semantic.textPrimary else semantic.textSecondary)
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
                             }
                         }
                     }
@@ -791,13 +1019,18 @@ private fun ComposerWithOverlaidShelf(
                         // Left: Paperclip (exact web #A1A1AA, 18dp, no bg/border)
                         IconButton(
                             onClick = onAttachClick,
-                            modifier = Modifier.testTag("chat_attach_button")
+                            modifier = Modifier
+                                .offset(x = (-10).dp)
+                                .size(40.dp)
+                                .testTag("chat_attach_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.AttachFile,
                                 contentDescription = stringResource(R.string.cd_attach_file),
                                 tint = semantic.textSecondary,
-                                modifier = Modifier.size(19.dp)
+                                modifier = Modifier
+                                    .size(19.dp)
+                                    .graphicsLayer { rotationZ = -35f }
                             )
                         }
 
@@ -817,6 +1050,7 @@ private fun ComposerWithOverlaidShelf(
                             Spacer(modifier = Modifier.width(2.dp))
                             val canSend = (inputText.isNotBlank() || !attachedName.isNullOrBlank()) && !isSending
                             DoubleRingSendButton(
+                                contextFraction = contextFraction,
                                 canSend = canSend,
                                 isSending = isSending,
                                 onClick = onSend
@@ -847,6 +1081,7 @@ private fun ComposerWithOverlaidShelf(
 
 @Composable
 private fun DoubleRingSendButton(
+    contextFraction: Float = 0f,
     canSend: Boolean,
     isSending: Boolean,
     onClick: () -> Unit
@@ -864,7 +1099,6 @@ private fun DoubleRingSendButton(
     }
     val outerRingColor = if (semantic.isDark) Color.White.copy(alpha = 0.16f) else Color(0xFFB4B4C0)
     val innerRingColor = if (semantic.isDark) Color(0xFF565562) else Color(0xFF9393A2)
-    val tickOutline = if (semantic.isDark) semantic.composerEnd else semantic.inputContainer
 
     Box(
         contentAlignment = Alignment.Center,
@@ -901,33 +1135,18 @@ private fun DoubleRingSendButton(
                 center = c
             )
 
-            // Purple context tick badge on top-right perimeter (#A58AEB)
-            val badgeCenter = Offset(size.width * 0.80f, size.height * 0.19f)
-            val badgeRadius = 5.2.dp.toPx()
-            drawCircle(
-                color = tickOutline,
-                radius = badgeRadius + 1.2.dp.toPx(),
-                center = badgeCenter
-            )
-            drawCircle(
-                color = ComposerContextPurple,
-                radius = badgeRadius,
-                center = badgeCenter
-            )
-            val tickPath = Path().apply {
-                moveTo(badgeCenter.x - 2.2.dp.toPx(), badgeCenter.y + 0.1.dp.toPx())
-                lineTo(badgeCenter.x - 0.4.dp.toPx(), badgeCenter.y + 1.8.dp.toPx())
-                lineTo(badgeCenter.x + 2.4.dp.toPx(), badgeCenter.y - 1.6.dp.toPx())
-            }
-            drawPath(
-                path = tickPath,
-                color = Color.White,
-                style = Stroke(
-                    width = 1.35.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
+            // Working context ring: purple arc grows with real context usage.
+            if (contextFraction > 0f) {
+                drawArc(
+                    color = ComposerContextPurple,
+                    startAngle = -90f,
+                    sweepAngle = 360f * contextFraction.coerceIn(0f, 1f),
+                    useCenter = false,
+                    topLeft = Offset(c.x - outerR, c.y - outerR),
+                    size = Size(outerR * 2, outerR * 2),
+                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
                 )
-            )
+            }
         }
 
         if (isSending) {
@@ -1138,12 +1357,12 @@ private fun MessageBubbleItem(
                     border = BorderStroke(1.dp, semantic.borderSubtle),
                     modifier = Modifier.fillMaxWidth(0.92f)
                 ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
+                    Column(modifier = Modifier.padding(top = 6.dp, bottom = 16.dp)) {
                         if (!message.delegationSummary.isNullOrBlank()) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = semantic.inputContainer,
-                                modifier = Modifier.padding(bottom = 10.dp)
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
                             ) {
                                 Text(
                                     text = message.delegationSummary,
@@ -1153,17 +1372,42 @@ private fun MessageBubbleItem(
                                 )
                             }
                         }
-                        if (!message.diagramJson.isNullOrBlank()) {
+                        if (!message.diagramJson.isNullOrBlank() && message.diagramJson.contains("\"kind\"")) {
+                            UniversalOutputWindow(outputJson = message.diagramJson, modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 10.dp))
+                        } else if (!message.diagramJson.isNullOrBlank()) {
                             PipelineDiagramWindow(
                                 diagramJson = message.diagramJson,
-                                modifier = Modifier.padding(bottom = 10.dp)
+                                modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 10.dp)
                             )
                         }
-                        FormattedMarkdownText(
-                            markdown = message.content,
-                            textColor = semantic.textPrimary,
-                            mutedColor = semantic.textSecondary
-                        )
+                        val legacyDiagram = remember(message.content, message.diagramJson) {
+                            if (message.diagramJson.isNullOrBlank() && MermaidDiagram.containsMermaid(message.content)) {
+                                MermaidDiagram.parseReply(message.content)
+                            } else null
+                        }
+                        if (legacyDiagram != null) {
+                            DiagramWindow(
+                                title = "",
+                                nodes = legacyDiagram.nodes,
+                                edges = legacyDiagram.edges,
+                                modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 10.dp)
+                            )
+                        }
+                        val codeBlocks = remember(message.content) { extractCodeBlocks(message.content) }
+                        codeBlocks.forEach { block ->
+                            CodePreviewCard(block = block, modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 10.dp))
+                        }
+                        val proseText = legacyDiagram?.cleanedText?.ifBlank { message.content }
+                            ?: if (codeBlocks.isNotEmpty()) stripCodeBlocks(message.content) else message.content
+                        if (proseText.isNotBlank()) {
+                            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                FormattedMarkdownText(
+                                    markdown = proseText,
+                                    textColor = semantic.textPrimary,
+                                    mutedColor = semantic.textSecondary
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1189,6 +1433,503 @@ private data class DiagramEdgeVisual(
  * Strictly diagram-only window inside chat message for showing pipeline DAG work.
  * Contains zero pills, zero buttons, and zero editing controls.
  */
+
+/** Code card with Preview/Code icon toggle. Preview is native (no WebView):
+ * visible React/HTML text rendered as a simple page. */
+@Composable
+private fun CodePreviewCard(block: CodeBlock, title: String = "", modifier: Modifier = Modifier) {
+    val semantic = MultiAgentThemeTokens.semantic
+    var showPreview by remember(block.code) { mutableStateOf(true) }
+    var fullScreen by remember(block.code) { mutableStateOf(false) }
+    val previewLines = remember(block.code) { previewLinesFromCode(block.code) }
+    Surface(
+        shape = RoundedCornerShape(14.dp), color = semantic.inputContainer,
+        border = BorderStroke(1.dp, semantic.borderSubtle),
+        modifier = modifier.fillMaxWidth().testTag("chat_code_preview_card")
+    ) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title.ifBlank { block.language.ifBlank { "code" } },
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                    color = semantic.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                // Icon toggle: eye = preview, </> = code
+                Row(
+                    modifier = Modifier.clip(RoundedCornerShape(999.dp))
+                        .background(if (semantic.isDark) Color.White.copy(alpha = 0.08f) else semantic.pillContainer)
+                        .padding(2.dp)
+                ) {
+                    IconButton(onClick = { fullScreen = true }, modifier = Modifier.size(34.dp).testTag("code_preview_fullscreen")) {
+                        Icon(Icons.Outlined.OpenInFull, contentDescription = "Full screen preview",
+                            tint = semantic.textSecondary, modifier = Modifier.size(17.dp))
+                    }
+                    IconButton(onClick = { showPreview = true }, modifier = Modifier.size(34.dp).testTag("code_preview_toggle")) {
+                        Icon(Icons.Outlined.Visibility, contentDescription = "Preview",
+                            tint = if (showPreview) semantic.textPrimary else semantic.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { showPreview = false }, modifier = Modifier.size(34.dp).testTag("code_code_toggle")) {
+                        Icon(Icons.Outlined.Code, contentDescription = "Code",
+                            tint = if (!showPreview) semantic.textPrimary else semantic.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            HorizontalDivider(color = semantic.borderSubtle)
+            val previewHtml = remember(block.code, block.language) { buildPreviewHtml(block) }
+            if (showPreview && previewHtml.isNotBlank()) {
+                // Real rendered web page preview inside the card. This is a
+                // preview surface for agent-generated page code only; the app
+                // UI itself is fully native Compose.
+                WebPreviewSurface(previewHtml, Modifier.fillMaxWidth().height(380.dp).testTag("code_preview_web"))
+            } else if (showPreview) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                        .background(if (semantic.isDark) Color(0xFF111114) else Color.White)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (previewLines.isEmpty()) {
+                        Text("Preview: no visible text in this code yet. Tap </> to see code.",
+                            color = semantic.textSecondary, fontSize = 13.sp)
+                    }
+                    previewLines.forEach { (tag, text) ->
+                        when (tag) {
+                            "h1" -> Text(text, color = semantic.textPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 30.sp)
+                            "h2" -> Text(text, color = semantic.textPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold, lineHeight = 25.sp)
+                            "h3", "title" -> Text(text, color = semantic.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            "button", "a" -> Surface(shape = RoundedCornerShape(999.dp), color = semantic.textPrimary) {
+                                Text(text, color = if (semantic.isDark) Color.Black else Color.White,
+                                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                            }
+                            "li" -> Text("•  $text", color = semantic.textPrimary, fontSize = 14.sp, lineHeight = 20.sp)
+                            else -> Text(text, color = semantic.textSecondary, fontSize = 14.sp, lineHeight = 20.sp)
+                        }
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(rememberScrollState())
+                        .padding(12.dp)
+                ) {
+                    Text(block.code, color = semantic.textPrimary,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, lineHeight = 17.sp))
+                }
+            }
+        }
+    }
+    if (fullScreen) {
+        val previewHtml = remember(block.code, block.language) { buildPreviewHtml(block) }
+        Dialog(onDismissRequest = { fullScreen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(modifier = Modifier.fillMaxSize(), color = Color.White) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(title.ifBlank { block.language.ifBlank { "Preview" } },
+                            color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { fullScreen = false }, modifier = Modifier.size(40.dp).testTag("code_preview_fullscreen_close")) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Close full screen", tint = Color.Black, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    if (previewHtml.isNotBlank()) {
+                        WebPreviewSurface(previewHtml, Modifier.fillMaxWidth().weight(1f).testTag("code_preview_web_full"))
+                    } else {
+                        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                            Text(block.code, color = Color.Black, fontSize = 12.sp, fontFamily = JetBrainsMonoFamily)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Agent-generated page preview surface. Drag/scroll/zoom work inside the
+ * card: touch is not stolen by the chat list, pinch zoom is enabled, and
+ * the page loads once (recomposition must not reset scroll position). */
+@Composable
+private fun WebPreviewSurface(previewHtml: String, modifier: Modifier = Modifier) {
+    AndroidView(
+        factory = { ctx ->
+            WebView(ctx).apply {
+                webViewClient = WebViewClient()
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = false
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.loadWithOverviewMode = true
+                settings.useWideViewPort = true
+                settings.setSupportZoom(true)
+                settings.builtInZoomControls = true
+                settings.displayZoomControls = false
+                isVerticalScrollBarEnabled = true
+                isHorizontalScrollBarEnabled = true
+                isNestedScrollingEnabled = true
+                setBackgroundColor(android.graphics.Color.WHITE)
+                setOnTouchListener { v, e ->
+                    when (e.actionMasked) {
+                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                    false
+                }
+            }
+        },
+        update = { wv ->
+            if (wv.tag != previewHtml) {
+                wv.tag = previewHtml
+                wv.loadDataWithBaseURL(null, previewHtml, "text/html", "utf-8", null)
+            }
+        },
+        onRelease = { wv -> wv.stopLoading(); wv.destroy() },
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun UniversalOutputWindow(outputJson: String, modifier: Modifier = Modifier) {
+    val semantic = MultiAgentThemeTokens.semantic
+    val parsed = remember(outputJson) {
+        runCatching { org.json.JSONObject(outputJson) }.getOrNull()
+    } ?: return
+    val kind = parsed.optString("kind", "diagram")
+    val title = parsed.optString("title")
+    val content = parsed.optString("content")
+    val url = parsed.optString("url")
+    if (kind == "diagram") {
+        val nodesArr = parsed.optJSONArray("nodes")
+        if (nodesArr != null && nodesArr.length() > 0) {
+            val edgesArr = parsed.optJSONArray("edges") ?: org.json.JSONArray()
+            val nodes = remember(outputJson) {
+                buildList {
+                    for (i in 0 until nodesArr.length()) {
+                        val o = nodesArr.optJSONObject(i) ?: continue
+                        add(
+                            MermaidDiagram.Node(
+                                id = o.optString("id"),
+                                title = o.optString("title").ifBlank { o.optString("id") },
+                                detail = o.optString("detail"),
+                                shape = o.optString("shape", "box"),
+                                layer = o.optInt("layer", 0)
+                            )
+                        )
+                    }
+                }
+            }
+            val edges = remember(outputJson) {
+                buildList {
+                    for (i in 0 until edgesArr.length()) {
+                        val e = edgesArr.optJSONObject(i) ?: continue
+                        add(MermaidDiagram.Edge(e.optString("from"), e.optString("to"), e.optString("label")))
+                    }
+                }
+            }
+            DiagramWindow(title = title, nodes = nodes, edges = edges, modifier = modifier)
+            return
+        }
+        // Diagram content that arrived as mermaid/flowchart text: parse and draw it.
+        val fromText = remember(content) { MermaidDiagram.diagramJsonFromToolContent(content, title) }
+        if (fromText != null) {
+            UniversalOutputWindow(outputJson = fromText, modifier = modifier)
+            return
+        }
+    }
+    if (kind == "code" || kind == "html" || kind == "react" || kind == "jsx") {
+        val lang = parsed.optString("language").ifBlank { if (kind == "html") "html" else "jsx" }
+        CodePreviewCard(block = CodeBlock(lang, content), title = title, modifier = modifier)
+        return
+    }
+    Surface(shape = RoundedCornerShape(14.dp), color = semantic.inputContainer,
+        border = BorderStroke(1.dp, semantic.borderSubtle), modifier = modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (title.isNotBlank()) Text(title, style = MaterialTheme.typography.titleSmall, color = semantic.textPrimary)
+            when (kind) {
+                "image", "video" -> Text(url.ifBlank { content }, color = semantic.textPrimary,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp))
+                else -> Text(content, color = semantic.textPrimary,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = if (kind == "table") JetBrainsMonoFamily else MaterialTheme.typography.bodyMedium.fontFamily,
+                        fontSize = 13.sp, lineHeight = 19.sp))
+            }
+        }
+    }
+}
+
+/**
+ * In-chat diagram window (bug 18). Clean architecture-map look: warm dotted
+ * canvas #F6F2E9, panel #FFFCF6, ink, accent #B9481F, coloured node fills.
+ * The window is only a viewpoint: the diagram is laid out at full scale,
+ * however big, and the user pans / pinch-zooms (10%-1000%) to view it.
+ * Nothing is fitted, cramped or cut. Diagram only - the only controls are
+ * small icon-only view controls (font, labels, lens, return).
+ */
+@Composable
+private fun DiagramWindow(
+    title: String,
+    nodes: List<MermaidDiagram.Node>,
+    edges: List<MermaidDiagram.Edge>,
+    modifier: Modifier = Modifier
+) {
+    val isDark = MultiAgentThemeTokens.semantic.isDark
+    val canvasBg = if (isDark) Color(0xFF161410) else Color(0xFFF6F2E9)
+    val dotColor = if (isDark) Color(0xFF2E2A21) else Color(0xFFDDD6C7)
+    val panel = if (isDark) Color(0xFF211D17) else Color(0xFFFFFCF6)
+    val border = if (isDark) Color(0xFF3D372C) else Color(0xFFD9D1C3)
+    val ink = if (isDark) Color(0xFFF7F1E3) else Color(0xFF141312)
+    val muted = if (isDark) Color(0xFFC9BFA9) else Color(0xFF5C574F)
+    val accent = if (isDark) Color(0xFFFF8A50) else Color(0xFFB9481F)
+
+    val nodeW = 176.dp
+    val layerGap = 158.dp
+    val colGap = 204.dp
+    val layers = remember(nodes) { nodes.groupBy { it.layer }.entries.sortedBy { it.key }.map { it.value } }
+    val maxCols = layers.maxOfOrNull { it.size } ?: 1
+    val contentW = colGap * maxCols + 32.dp
+    val contentH = layerGap * layers.size + 32.dp
+    fun nodeHeight(n: MermaidDiagram.Node) = if (n.detail.isBlank()) 62.dp else 88.dp
+    val positions = remember(nodes) {
+        buildMap {
+            layers.forEachIndexed { li, layerNodes ->
+                val rowW = colGap * layerNodes.size
+                val startX = (contentW - rowW) / 2 + 14.dp
+                layerNodes.forEachIndexed { ni, n ->
+                    put(n.id, (startX + colGap * ni) to (16.dp + layerGap * li))
+                }
+            }
+        }
+    }
+
+    var scale by remember(nodes) { mutableStateOf(1f) }
+    var offset by remember(nodes) { mutableStateOf(Offset.Zero) }
+    var showLabels by remember { mutableStateOf(true) }
+    var bigFont by remember { mutableStateOf(false) }
+    var windowSize by remember { mutableStateOf(Size.Zero) }
+    val baseDensityValue = androidx.compose.ui.platform.LocalDensity.current.density
+
+    Surface(
+        shape = RoundedCornerShape(14.dp), color = canvasBg,
+        border = BorderStroke(1.dp, border),
+        modifier = modifier.fillMaxWidth().testTag("chat_diagram_window")
+    ) {
+        Column {
+            // Slim visual header: title + icon-only view controls (mobile).
+            Row(
+                modifier = Modifier.fillMaxWidth().background(panel)
+                    .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier.size(22.dp).clip(RoundedCornerShape(6.dp)).background(accent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("◆", color = panel, fontSize = 11.sp)
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = title.ifBlank { "Diagram" },
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = SpaceGroteskFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 13.sp
+                    ),
+                    color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = { bigFont = !bigFont }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Outlined.TextFields, contentDescription = "Font size",
+                        tint = if (bigFont) accent else muted, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { showLabels = !showLabels }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Outlined.Label, contentDescription = "Wire labels",
+                        tint = if (showLabels) accent else muted, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = {
+                        // Lens: view the whole diagram (viewpoint only, layout unchanged).
+                        if (windowSize.width > 0 && contentW.value > 0) {
+                            val fit = minOf(
+                                windowSize.width / (contentW.value * baseDensityValue),
+                                windowSize.height / (contentH.value * baseDensityValue)
+                            ).coerceIn(0.1f, 10f)
+                            scale = fit; offset = Offset.Zero
+                        }
+                    },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(Icons.Outlined.Search, contentDescription = "View whole diagram",
+                        tint = muted, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = { scale = 1f; offset = Offset.Zero },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(Icons.Outlined.RestartAlt, contentDescription = "Return to start view",
+                        tint = muted, modifier = Modifier.size(18.dp))
+                }
+            }
+            Box(
+                modifier = Modifier.fillMaxWidth().height(420.dp).clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                    .onSizeChanged { windowSize = Size(it.width.toFloat(), it.height.toFloat()) }
+                    .pointerInput(nodes) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            scale = (scale * zoom).coerceIn(0.1f, 10f)
+                            offset += pan
+                        }
+                    }
+            ) {
+                // Vector-sharp zoom: content is re-laid-out/redrawn at the zoom
+                // density instead of bitmap-scaling a layer, so letters, boxes
+                // and circles stay crisp at any zoom (10%-1000%).
+                val baseDensity = androidx.compose.ui.platform.LocalDensity.current
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalDensity provides
+                        androidx.compose.ui.unit.Density(baseDensity.density * scale, baseDensity.fontScale)
+                ) {
+                Box(
+                    modifier = Modifier.size(contentW, contentH)
+                        .graphicsLayer {
+                            translationX = offset.x; translationY = offset.y
+                            transformOrigin = TransformOrigin(0f, 0f)
+                        }
+                        .drawBehind {
+                            val step = 22.dp.toPx()
+                            var x = step / 2
+                            while (x < size.width) {
+                                var y = step / 2
+                                while (y < size.height) {
+                                    drawCircle(dotColor, radius = 1.4.dp.toPx(), center = Offset(x, y))
+                                    y += step
+                                }
+                                x += step
+                            }
+                        }
+                ) {
+                    // Orthogonal labelled wires.
+                    Canvas(modifier = Modifier.size(contentW, contentH)) {
+                        val wire = if (isDark) Color(0xFFA79B84) else Color(0xFF8A8172)
+                        edges.forEach { e ->
+                            val from = positions[e.from] ?: return@forEach
+                            val to = positions[e.to] ?: return@forEach
+                            val fromNode = nodes.firstOrNull { it.id == e.from }
+                            val x1 = (from.first + nodeW / 2).toPx()
+                            val y1 = (from.second + (fromNode?.let { nodeHeight(it) } ?: 62.dp)).toPx()
+                            val x2 = (to.first + nodeW / 2).toPx()
+                            val y2 = to.second.toPx()
+                            val midY = (y1 + y2) / 2
+                            val path = Path().apply {
+                                moveTo(x1, y1); lineTo(x1, midY); lineTo(x2, midY); lineTo(x2, y2)
+                            }
+                            drawPath(path, wire, style = Stroke(width = 1.6.dp.toPx()))
+                            // Arrowhead at target.
+                            val ah = 7.dp.toPx()
+                            val dir = if (y2 >= y1) 1f else -1f
+                            drawPath(
+                                Path().apply {
+                                    moveTo(x2, y2)
+                                    lineTo(x2 - ah * 0.6f, y2 - ah * dir)
+                                    lineTo(x2 + ah * 0.6f, y2 - ah * dir)
+                                    close()
+                                },
+                                accent
+                            )
+                            drawCircle(accent, radius = 2.4.dp.toPx(), center = Offset(x1, y1))
+                        }
+                    }
+                    // Wire labels.
+                    if (showLabels) {
+                        edges.filter { it.label.isNotBlank() }.forEach { e ->
+                            val from = positions[e.from] ?: return@forEach
+                            val to = positions[e.to] ?: return@forEach
+                            val midX = (from.first + to.first) / 2 + nodeW / 2
+                            val midY = (from.second + to.second) / 2 + 36.dp
+                            Surface(
+                                shape = RoundedCornerShape(6.dp), color = panel,
+                                border = BorderStroke(1.dp, border),
+                                modifier = Modifier.offset(x = midX - 34.dp, y = midY)
+                                    .widthIn(max = 110.dp)
+                            ) {
+                                Text(
+                                    e.label, color = muted, fontSize = 10.sp,
+                                    fontFamily = JetBrainsMonoFamily, maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    // Node cards.
+                    nodes.forEach { n ->
+                        val pos = positions[n.id] ?: return@forEach
+                        val (fill, stroke) = if (isDark) when (n.shape) {
+                            "diamond" -> Color(0xFF4A3A10) to Color(0xFFFFC94D)
+                            "circle" -> Color(0xFF33255E) to Color(0xFFB197FC)
+                            "round" -> Color(0xFF173D24) to Color(0xFF69DB7C)
+                            else -> when (kotlin.math.abs(n.id.hashCode()) % 3) {
+                                0 -> Color(0xFF4D2A12) to Color(0xFFFFA94D)
+                                1 -> panel to Color(0xFF6B6152)
+                                else -> Color(0xFF12314D) to Color(0xFF74C0FC)
+                            }
+                        } else when (n.shape) {
+                            "diamond" -> Color(0xFFFFEC99) to Color(0xFFF08C00)
+                            "circle" -> Color(0xFFE5DBFF) to Color(0xFF6741D9)
+                            "round" -> Color(0xFFD3F9D8) to Color(0xFF2B8A3E)
+                            else -> when (kotlin.math.abs(n.id.hashCode()) % 3) {
+                                0 -> Color(0xFFFFD8A8) to Color(0xFFD9480F)
+                                1 -> panel to Color(0xFFC4B9A6)
+                                else -> Color(0xFFE7F5FF) to Color(0xFF1971C2)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(if (n.shape == "diamond") 6.dp else 12.dp),
+                            color = fill, border = BorderStroke(1.4.dp, stroke),
+                            shadowElevation = 2.dp,
+                            modifier = Modifier.offset(x = pos.first, y = pos.second)
+                                .width(nodeW).height(nodeHeight(n))
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (n.shape == "diamond") {
+                                        Text("◆ ", color = accent, fontSize = 11.sp)
+                                    }
+                                    Text(
+                                        n.title, color = ink,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontFamily = SpaceGroteskFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = if (bigFont) 15.sp else 13.sp,
+                                            lineHeight = if (bigFont) 19.sp else 17.sp
+                                        ),
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (n.detail.isNotBlank()) {
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        n.detail, color = muted,
+                                        fontSize = if (bigFont) 12.5.sp else 11.sp,
+                                        lineHeight = if (bigFont) 16.sp else 14.sp,
+                                        maxLines = 3, overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun PipelineDiagramWindow(
     diagramJson: String,
@@ -1391,5 +2132,26 @@ private fun ThinkingDotsBubble(activeAgent: AgentEntity?) {
                 }
             }
         }
+    }
+}
+
+/** Official GitHub Octocat mark (16x16 path), drawn as vector — no WebView. */
+@Composable
+fun GithubOctocatIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val p = androidx.compose.ui.graphics.Path().apply {
+            // Simplified octocat silhouette scaled to canvas
+            val w = size.width; val h = size.height
+            moveTo(w*0.50f, h*0.02f)
+            cubicTo(w*0.78f, h*0.02f, w*0.98f, h*0.22f, w*0.98f, h*0.46f)
+            cubicTo(w*0.98f, h*0.66f, w*0.86f, h*0.80f, w*0.70f, h*0.88f)
+            lineTo(w*0.70f, h*0.98f); lineTo(w*0.58f, h*0.98f); lineTo(w*0.58f, h*0.86f)
+            cubicTo(w*0.52f, h*0.88f, w*0.48f, h*0.88f, w*0.42f, h*0.86f)
+            lineTo(w*0.42f, h*0.98f); lineTo(w*0.30f, h*0.98f); lineTo(w*0.30f, h*0.88f)
+            cubicTo(w*0.14f, h*0.80f, w*0.02f, h*0.66f, w*0.02f, h*0.46f)
+            cubicTo(w*0.02f, h*0.22f, w*0.22f, h*0.02f, w*0.50f, h*0.02f)
+            close()
+        }
+        drawPath(p, tint)
     }
 }

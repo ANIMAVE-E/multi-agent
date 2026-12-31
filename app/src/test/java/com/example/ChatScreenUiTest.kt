@@ -302,7 +302,7 @@ class ChatScreenUiTest {
                 category = "Other",
                 testStatus = if (idx <= 5) "WORKING" else "UNTESTED",
                 latencyMs = (idx * 100L),
-                pinnedInPicker = idx in 1..3
+                inPicker = idx in 1..3
             )
         } + ModelEntryEntity(
             agentId = mainAgent.id,
@@ -310,7 +310,7 @@ class ChatScreenUiTest {
             category = "Other",
             testStatus = "WORKING",
             latencyMs = 90L,
-            pinnedInPicker = true
+            inPicker = true
         )
 
         var settingsOpened = false

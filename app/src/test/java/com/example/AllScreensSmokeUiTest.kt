@@ -264,7 +264,7 @@ class AllScreensSmokeUiTest {
                 category = "Best overall",
                 testStatus = "WORKING",
                 latencyMs = 310L,
-                pinnedInPicker = true
+                inPicker = true
             ),
             ModelEntryEntity(
                 agentId = mainAgent.id,
@@ -272,7 +272,7 @@ class AllScreensSmokeUiTest {
                 category = "Light & cheap",
                 testStatus = "WORKING",
                 latencyMs = 190L,
-                pinnedInPicker = true
+                inPicker = true
             )
         )
         var addedManual: String? = null

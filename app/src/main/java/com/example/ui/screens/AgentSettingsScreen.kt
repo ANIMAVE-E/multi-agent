@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
@@ -115,7 +116,13 @@ fun AgentSettingsScreen(
     onStartOrStopBatchTest: (AgentEntity, List<ModelEntryEntity>) -> Unit,
     onSave: (AgentEntity) -> Unit,
     onAddManualModel: (agentId: String, modelId: String) -> Unit = { _, _ -> },
-    onToggleModelPinned: (agentId: String, modelId: String, pinned: Boolean) -> Unit = { _, _, _ -> }
+    onToggleModelPinned: (agentId: String, modelId: String, pinned: Boolean) -> Unit = { _, _, _ -> },
+    savedWorkspaceUrl: String = "",
+    savedWorkspaceToken: String = "",
+    isTestingWorkspace: Boolean = false,
+    workspaceTestResult: String? = null,
+    onSaveWorkspace: (url: String, token: String) -> Unit = { _, _ -> },
+    onTestWorkspace: (url: String, token: String) -> Unit = { _, _ -> }
 ) {
     val semantic = MultiAgentThemeTokens.semantic
     val listState = rememberLazyListState()
@@ -131,6 +138,8 @@ fun AgentSettingsScreen(
     var selectedModel by remember(agent.id) { mutableStateOf(agent.selectedModel) }
     var baseUrl by remember(agent.id) { mutableStateOf(agent.baseUrl) }
     var thinkingEffort by remember(agent.id) { mutableStateOf(agent.thinkingEffort) }
+    var workspaceUrl by remember(savedWorkspaceUrl) { mutableStateOf(savedWorkspaceUrl) }
+    var workspaceToken by remember(savedWorkspaceToken) { mutableStateOf(savedWorkspaceToken) }
     var persona by remember(agent.id) { mutableStateOf(agent.persona) }
     var customContext by remember(agent.id) { mutableStateOf(agent.customContext) }
 
@@ -181,7 +190,7 @@ fun AgentSettingsScreen(
     val workingModels = remember(models) { models.filter { it.testStatus == "WORKING" } }
     val failedCount = remember(models) { models.count { it.testStatus == "FAILED" || it.testStatus == "TIMEOUT" } }
     val hasAnyTests = remember(models) { models.any { it.testStatus != "UNTESTED" } }
-    val pinnedModels = remember(models) { models.filter { it.pinnedInPicker } }
+    val pinnedModels = remember(models) { models.filter { it.inPicker } }
     val fastestModel = remember(workingModels) { workingModels.minByOrNull { it.latencyMs ?: Long.MAX_VALUE } }
     val bestOverallModel = remember(workingModels) {
         workingModels.filter { it.category == "Best overall" }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
@@ -218,7 +227,7 @@ fun AgentSettingsScreen(
                     top = statusTop + 66.dp,
                     bottom = 12.dp
                 ),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
             // Header
             item(key = "header") {
@@ -440,13 +449,13 @@ fun AgentSettingsScreen(
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
+                                            modifier = Modifier.padding(start = 9.dp, end = 5.dp, top = 4.dp, bottom = 4.dp)
                                         ) {
                                             Text(
                                                 text = pm.modelId,
                                                 style = MaterialTheme.typography.labelMedium.copy(
                                                     fontFamily = JetBrainsMonoFamily,
-                                                    fontSize = 11.5.sp
+                                                    fontSize = 11.sp
                                                 ),
                                                 color = if (active) semantic.amber else semantic.textPrimary,
                                                 maxLines = 1,
@@ -456,8 +465,7 @@ fun AgentSettingsScreen(
                                             Box(
                                                 contentAlignment = Alignment.Center,
                                                 modifier = Modifier
-                                                    .minimumInteractiveComponentSize()
-                                                    .size(20.dp)
+                                                    .size(18.dp)
                                                     .clip(CircleShape)
                                                     .clickable { onToggleModelPinned(agent.id, pm.modelId, false) }
                                             ) {
@@ -465,7 +473,7 @@ fun AgentSettingsScreen(
                                                     imageVector = Icons.Outlined.Close,
                                                     contentDescription = "Remove ${pm.modelId} from picker",
                                                     tint = semantic.textSecondary,
-                                                    modifier = Modifier.size(14.dp)
+                                                    modifier = Modifier.size(12.dp)
                                                 )
                                             }
                                         }
@@ -560,8 +568,8 @@ fun AgentSettingsScreen(
             if (workingModels.isNotEmpty()) {
                 item(key = "highlights") {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.fillMaxWidth().height(88.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         bestOverallModel?.let { best ->
                             HighlightModelCard(
@@ -570,7 +578,7 @@ fun AgentSettingsScreen(
                                 latencyMs = best.latencyMs,
                                 isSelected = selectedModel == best.modelId,
                                 onClick = { selectedModel = best.modelId },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f).fillMaxHeight()
                             )
                         }
                         fastestModel?.let { fast ->
@@ -580,7 +588,7 @@ fun AgentSettingsScreen(
                                 latencyMs = fast.latencyMs,
                                 isSelected = selectedModel == fast.modelId,
                                 onClick = { selectedModel = fast.modelId },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f).fillMaxHeight()
                             )
                         }
                     }
@@ -661,7 +669,7 @@ fun AgentSettingsScreen(
                 items(filteredModels, key = { it.modelId }) { model ->
                     val isSelected = model.modelId == selectedModel
                     Surface(
-                        onClick = { selectedModel = model.modelId },
+                        onClick = { selectedModel = model.modelId; onToggleModelPinned(agent.id, model.modelId, true) },
                         shape = RoundedCornerShape(14.dp),
                         color = semantic.cardContainer,
                         border = BorderStroke(
@@ -693,14 +701,14 @@ fun AgentSettingsScreen(
                             )
                             IconButton(
                                 onClick = {
-                                    onToggleModelPinned(agent.id, model.modelId, !model.pinnedInPicker)
+                                    onToggleModelPinned(agent.id, model.modelId, !model.inPicker)
                                 },
                                 modifier = Modifier.testTag("model_pin_btn_${model.modelId}")
                             ) {
                                 Icon(
-                                    imageVector = if (model.pinnedInPicker) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
-                                    contentDescription = if (model.pinnedInPicker) "Remove from picker" else "Add to picker",
-                                    tint = if (model.pinnedInPicker) semantic.amber else semantic.textSecondary,
+                                    imageVector = if (model.inPicker) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                                    contentDescription = if (model.inPicker) "Remove from picker" else "Add to picker",
+                                    tint = if (model.inPicker) semantic.amber else semantic.textSecondary,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -720,14 +728,14 @@ fun AgentSettingsScreen(
                         }
 
                         DarkSurfaceCard(
-                            cornerRadius = 18.dp,
-                            contentPadding = PaddingValues(12.dp)
+                            cornerRadius = 16.dp,
+                            contentPadding = PaddingValues(10.dp)
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable { expandedGroups[category] = !isExpanded }
-                                    .padding(horizontal = 6.dp, vertical = 8.dp),
+                                    .padding(horizontal = 4.dp, vertical = 3.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
@@ -739,7 +747,7 @@ fun AgentSettingsScreen(
                                         shape = RoundedCornerShape(10.dp),
                                         color = semantic.inputContainer,
                                         border = BorderStroke(1.dp, semantic.borderSubtle),
-                                        modifier = Modifier.size(30.dp)
+                                        modifier = Modifier.size(26.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(
@@ -753,7 +761,7 @@ fun AgentSettingsScreen(
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Text(
                                         text = category,
-                                        style = MaterialTheme.typography.titleMedium,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
                                         color = semantic.textPrimary
                                     )
                                 }
@@ -770,14 +778,14 @@ fun AgentSettingsScreen(
                                             text = "✓ $catWorking · × $catFailed",
                                             style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
                                             color = semantic.textSecondary,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                         )
                                     }
                                     Surface(
                                         shape = RoundedCornerShape(9.dp),
                                         color = semantic.inputContainer,
                                         border = BorderStroke(1.dp, semantic.borderSubtle),
-                                        modifier = Modifier.size(28.dp)
+                                        modifier = Modifier.size(24.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(
@@ -793,8 +801,8 @@ fun AgentSettingsScreen(
 
                             AnimatedVisibility(visible = isExpanded) {
                                 Column(
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.padding(top = 8.dp)
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(top = 6.dp)
                                 ) {
                                     catModels
                                         .sortedWith(compareBy({ it.testStatus != "WORKING" }, { it.latencyMs ?: Long.MAX_VALUE }))
@@ -803,9 +811,9 @@ fun AgentSettingsScreen(
                                                 model = model,
                                                 isSelected = model.modelId == selectedModel,
                                                 isFastest = model.modelId == fastestModel?.modelId,
-                                                onClick = { selectedModel = model.modelId },
+                                                onClick = { selectedModel = model.modelId; onToggleModelPinned(agent.id, model.modelId, true) },
                                                 onTogglePinned = {
-                                                    onToggleModelPinned(agent.id, model.modelId, !model.pinnedInPicker)
+                                                    onToggleModelPinned(agent.id, model.modelId, !model.inPicker)
                                                 }
                                             )
                                         }
@@ -859,9 +867,99 @@ fun AgentSettingsScreen(
                 DarkDropdownField(
                     label = "Thinking effort",
                     selected = thinkingEffort,
-                    options = listOf("Low", "Medium", "High"),
+                    options = listOf("Low", "Medium", "High", "Max"),
                     onSelect = { thinkingEffort = it }
                 )
+            }
+
+            // Workspace server (shared by Leader + Employees, on-device only)
+            item(key = "workspace_section") {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(top = 10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Workspace",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = semantic.textPrimary
+                        )
+                        Text(
+                            text = if (savedWorkspaceUrl.isNotBlank() && savedWorkspaceToken.isNotBlank())
+                                "configured" else "not configured",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = semantic.textSecondary
+                        )
+                    }
+                    Text(
+                        text = "Project folders on your own server where the Leader and Employees work. Shared for all agents; URL and token stay on this device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.textSecondary
+                    )
+                    DarkTextField(
+                        value = workspaceUrl,
+                        onValueChange = { workspaceUrl = it },
+                        label = "Workspace URL",
+                        placeholder = "https://your-server.example.com",
+                        monospace = true,
+                        testTag = "settings_workspace_url_input"
+                    )
+                    if (workspaceUrl.isNotBlank() && isInsecureUrl(workspaceUrl)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = semantic.amber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Warning: plain HTTP sends the workspace token unencrypted. Prefer HTTPS.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = semantic.amber
+                            )
+                        }
+                    }
+                    DarkTextField(
+                        value = workspaceToken,
+                        onValueChange = { workspaceToken = it },
+                        label = "Workspace token",
+                        placeholder = "Bearer token",
+                        isSecret = true,
+                        monospace = true,
+                        testTag = "settings_workspace_token_input"
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedPillButton(
+                            text = if (isTestingWorkspace) "Testing…" else "Test connection",
+                            onClick = { onTestWorkspace(workspaceUrl, workspaceToken) },
+                            enabled = !isTestingWorkspace,
+                            modifier = Modifier.weight(1f),
+                            testTag = "settings_workspace_test_button"
+                        )
+                        PrimaryPillButton(
+                            text = "Save workspace",
+                            leadingIcon = Icons.Rounded.Check,
+                            onClick = { onSaveWorkspace(workspaceUrl, workspaceToken) },
+                            modifier = Modifier.weight(1f),
+                            testTag = "settings_workspace_save_button"
+                        )
+                    }
+                    if (!workspaceTestResult.isNullOrBlank()) {
+                        Text(
+                            text = workspaceTestResult,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (workspaceTestResult.startsWith("Connected")) semantic.green else semantic.red,
+                            modifier = Modifier.testTag("settings_workspace_test_result")
+                        )
+                    }
+                }
             }
 
             if (!role.equals("Leader", ignoreCase = true)) {
@@ -949,19 +1047,19 @@ private fun HighlightModelCard(
         border = BorderStroke(1.dp, if (isSelected) semantic.amber else semantic.borderSubtle),
         modifier = modifier
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 15.sp),
                 color = semantic.textPrimary,
                 maxLines = 2
             )
             Spacer(modifier = Modifier.height(3.dp))
             Text(
                 text = modelId,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFamily, fontSize = 11.sp),
                 color = semantic.textSecondary,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(5.dp))
@@ -988,13 +1086,13 @@ private fun GroupedModelCard(
 
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(14.dp),
         color = bgColor,
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -1008,7 +1106,7 @@ private fun GroupedModelCard(
                         style = MaterialTheme.typography.bodyLarge.copy(
                             fontFamily = JetBrainsMonoFamily,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp
+                            fontSize = 13.sp
                         ),
                         color = semantic.textPrimary,
                         maxLines = 1,
@@ -1021,7 +1119,7 @@ private fun GroupedModelCard(
                         StatusBadge("FASTEST", semantic.green, semantic.greenContainer)
                     }
                 }
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1033,14 +1131,18 @@ private fun GroupedModelCard(
                         borderColor = semantic.amber.copy(alpha = 0.55f)
                     )
                 }
-                Spacer(modifier = Modifier.height(4.dp))
+                if (model.description.isNotBlank() || model.testStatus == "FAILED" || model.testStatus == "TIMEOUT") {
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = if (model.testStatus == "FAILED" || model.testStatus == "TIMEOUT") {
                         "Error: ${model.errorCode ?: model.testStatus}"
                     } else model.description,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (model.testStatus == "FAILED" || model.testStatus == "TIMEOUT") semantic.red else semantic.textSecondary
+                    color = if (model.testStatus == "FAILED" || model.testStatus == "TIMEOUT") semantic.red else semantic.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
+                }
             }
 
             Spacer(modifier = Modifier.width(6.dp))
@@ -1067,12 +1169,12 @@ private fun GroupedModelCard(
                 }
                 IconButton(
                     onClick = onTogglePinned,
-                    modifier = Modifier.testTag("model_pin_btn_${model.modelId}")
+                    modifier = Modifier.size(36.dp).testTag("model_pin_btn_${model.modelId}")
                 ) {
                     Icon(
-                        imageVector = if (model.pinnedInPicker) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
-                        contentDescription = if (model.pinnedInPicker) "Remove from picker" else "Add to picker",
-                        tint = if (model.pinnedInPicker) semantic.amber else semantic.textSecondary,
+                        imageVector = if (model.inPicker) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                        contentDescription = if (model.inPicker) "Remove from picker" else "Add to picker",
+                        tint = if (model.inPicker) semantic.amber else semantic.textSecondary,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -1095,9 +1197,9 @@ private fun StatusBadge(
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, letterSpacing = 0.6.sp),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, letterSpacing = 0.5.sp),
             color = textColor,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
         )
     }
 }

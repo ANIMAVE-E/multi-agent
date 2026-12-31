@@ -501,6 +501,7 @@ fun McpScreen(
 }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 private fun McpServerItemCard(
     server: McpServerEntity,
     isTesting: Boolean,

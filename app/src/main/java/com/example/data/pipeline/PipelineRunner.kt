@@ -8,6 +8,8 @@ import com.example.data.local.TelemetryEventEntity
 import com.example.data.network.ChatCompletionResult
 import com.example.data.network.EndpointClient
 import com.example.data.network.SimpleChatTurn
+import com.example.data.repository.AgentRuntime
+import com.example.data.repository.ArchCore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,8 +50,9 @@ class PipelineRunner(
     private val timeBudgetMs: Long = 180_000L,
     private val chatbotAttemptsCounter: AtomicInteger = AtomicInteger(0)
 ) {
-    val effectiveConcurrency: Int = maxConcurrency.coerceIn(6, 8)
-    val effectiveBatchSize: Int = batchSize.coerceIn(1, 20)
+    // Capacity-based, no fixed cap: Leader may raise concurrency; waves queue.
+    val effectiveConcurrency: Int = maxConcurrency.coerceAtLeast(1)
+    val effectiveBatchSize: Int = batchSize.coerceAtLeast(1)
 
     suspend fun execute(
         threadId: String,
@@ -398,7 +401,7 @@ class PipelineRunner(
         }
 
         val remainingMs = effectiveDeadlineMs - System.currentTimeMillis()
-        if (remainingMs <= 0L) {
+        if (AgentRuntime.guardMode == "pause" && remainingMs <= 0L) {
             return CardExecutionResult(
                 pack = pack,
                 status = CardExecutionStatus.CANCELLED_BUDGET,
@@ -408,7 +411,7 @@ class PipelineRunner(
                 errorMessage = "Pipeline time budget exhausted."
             )
         }
-        if (tokensCounter.get() >= tokenBudget) {
+        if (AgentRuntime.guardMode == "pause" && tokensCounter.get() >= tokenBudget) {
             return CardExecutionResult(
                 pack = pack,
                 status = CardExecutionStatus.CANCELLED_BUDGET,
@@ -488,7 +491,7 @@ class PipelineRunner(
         var loopIndex = 0
 
         while (loopIndex < maxLoops) {
-            if (System.currentTimeMillis() >= effectiveDeadlineMs || tokensCounter.get() >= tokenBudget) {
+            if (AgentRuntime.guardMode == "pause" && (System.currentTimeMillis() >= effectiveDeadlineMs || tokensCounter.get() >= tokenBudget)) {
                 return CardExecutionResult(
                     pack = pack,
                     status = CardExecutionStatus.CANCELLED_BUDGET,
@@ -567,7 +570,9 @@ class PipelineRunner(
             lastOutput = res.content
 
             val checkOutcome = PipelineChecker.verifyCardOutput(pack, lastOutput)
-            if (checkOutcome.passed) {
+            if (checkOutcome.passed || AgentRuntime.checkerMode != "enforce") {
+                // Advisory default: failing checks are recorded, work continues.
+                if (!checkOutcome.passed) lastFailingChecks = checkOutcome.failingChecks
                 onTelemetryEvent(
                     TelemetryEventEntity(
                         agentId = ownerAgent.id,
@@ -738,7 +743,8 @@ class PipelineRunner(
     ): List<SimpleChatTurn> {
         val systemText = buildString {
             append("Identity: ${employee.name} (${employee.role}, model: ${employee.selectedModel}, effort: ${employee.thinkingEffort}).\n")
-            append("Leader: $leaderName assigned Contract Pack '${pack.id}' (${pack.title}). Fix/deliver result for $leaderName.\n")
+            append("Web page function: if this task is a web page/website/React page, a complete self-contained HTML file (inline CSS+JS) or full React component as the result can be shown by the Leader with show_output, which renders the real preview. Page design is independent of this app interface.\n")
+            append("Leader: $leaderName assigned Contract Pack '${pack.id}' (${pack.title}). Result goes to $leaderName.\n")
             if (employee.persona.isNotBlank()) {
                 append("Persona: ${employee.persona.trim()}\n")
             }

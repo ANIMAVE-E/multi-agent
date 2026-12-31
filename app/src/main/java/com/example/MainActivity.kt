@@ -45,6 +45,7 @@ import com.example.ui.screens.EmployeesScreen
 import com.example.ui.screens.GuideScreen
 import com.example.ui.screens.McpScreen
 import com.example.ui.screens.MonitorScreen
+import com.example.ui.screens.VmScreen
 import com.example.ui.theme.MultiAgentTheme
 import com.example.ui.theme.MultiAgentThemeTokens
 import kotlinx.coroutines.launch
@@ -83,9 +84,14 @@ private fun MultiAgentRootApp(
     val telemetry by vm.telemetry.collectAsStateWithLifecycle()
     val mcpServers by vm.mcpServers.collectAsStateWithLifecycle()
     val pipelineRuns by vm.pipelineRuns.collectAsStateWithLifecycle()
+    val eventLog by vm.eventLog.collectAsStateWithLifecycle()
     val activeThreadId by vm.activeThreadId.collectAsStateWithLifecycle()
     val activeAgentId by vm.activeAgentId.collectAsStateWithLifecycle()
     val currentMessages by vm.currentMessages.collectAsStateWithLifecycle()
+    val workspaceUrl by vm.workspaceUrl.collectAsStateWithLifecycle()
+    val workspaceToken by vm.workspaceToken.collectAsStateWithLifecycle()
+    val isTestingWorkspace by vm.isTestingWorkspace.collectAsStateWithLifecycle()
+    val workspaceTestResult by vm.workspaceTestResult.collectAsStateWithLifecycle()
 
     val isSending by vm.isSendingMessage.collectAsStateWithLifecycle()
     val testingAgentIds by vm.testingAgentIds.collectAsStateWithLifecycle()
@@ -102,6 +108,24 @@ private fun MultiAgentRootApp(
     var showClearDataDialog by remember { mutableStateOf(false) }
     var chatPrefillText by remember { mutableStateOf<String?>(null) }
 
+    val pendingAppAction by vm.pendingAppAction.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingAppAction) {
+        val act = pendingAppAction ?: return@LaunchedEffect
+        vm.consumeAppAction()
+        when {
+            act.startsWith("open_section:") -> {
+                val route = when (act.removePrefix("open_section:")) {
+                    "employees" -> DrawerDestination.EMPLOYEES.route
+                    "monitor" -> DrawerDestination.MONITOR.route
+                    "mcp" -> DrawerDestination.MCP.route
+                    "guide" -> DrawerDestination.GUIDE.route
+                    else -> DrawerDestination.CHAT.route
+                }
+                navController.navigate(route) { popUpTo(DrawerDestination.CHAT.route) { saveState = true }; launchSingleTop = true; restoreState = true }
+            }
+            act.startsWith("open_settings:") -> navController.navigate("agent_settings/" + act.removePrefix("open_settings:"))
+        }
+    }
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
         if (!msg.isNullOrBlank()) {
@@ -191,8 +215,11 @@ private fun MultiAgentRootApp(
                             onOpenCall = { showVoiceSheet = true },
                             onSelectAgent = { vm.selectActiveAgent(it) },
                             onSelectModel = { agentId, modelId -> vm.selectModelForAgent(agentId, modelId) },
+                            onSelectEffort = { agentId, effort -> vm.selectEffortForAgent(agentId, effort) },
                             onOpenAgentSettings = { id -> navController.navigate("agent_settings/$id") },
-                            onSendMessage = { text, name, mime -> vm.sendChatMessage(text, name, mime) }
+                            onSendMessage = { text, name, mime -> vm.sendChatMessage(text, name, mime) },
+                            onOpenGithub = { navigateTopLevel(DrawerDestination.VM.route) },
+                            onStopRun = { vm.stopCurrentRun() }
                         )
                     }
 
@@ -223,9 +250,16 @@ private fun MultiAgentRootApp(
                             allMessages = allMessages,
                             telemetry = telemetry,
                             pipelineRuns = pipelineRuns,
+                            eventLog = eventLog,
+                            onIntervention = { vm.setIntervention(it) },
                             onOpenDrawer = openDrawer,
                             onOpenCall = { showVoiceSheet = true }
                         )
+                    }
+
+                    composable(DrawerDestination.VM.route) {
+                        VmScreen(workspaceUrl = workspaceUrl, workspaceToken = workspaceToken,
+                            onOpenDrawer = openDrawer, onOpenCall = { showVoiceSheet = true })
                     }
 
                     composable(DrawerDestination.MCP.route) {
@@ -278,6 +312,12 @@ private fun MultiAgentRootApp(
                                 onStartOrStopBatchTest = { draft, models ->
                                     vm.startOrStopBatchModelTest(draft, models)
                                 },
+                                savedWorkspaceUrl = workspaceUrl,
+                                savedWorkspaceToken = workspaceToken,
+                                isTestingWorkspace = isTestingWorkspace,
+                                workspaceTestResult = workspaceTestResult,
+                                onSaveWorkspace = { url, token -> vm.saveWorkspaceConfig(url, token) },
+                                onTestWorkspace = { url, token -> vm.testWorkspaceConnection(url, token) },
                                 onSave = { updated ->
                                     vm.saveAgentConfig(updated)
                                     navController.popBackStack()

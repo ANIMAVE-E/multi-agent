@@ -13,6 +13,7 @@ import com.example.data.local.McpServerEntity
 import com.example.data.local.ModelEntryEntity
 import com.example.data.local.PipelineRunEntity
 import com.example.data.local.TelemetryEventEntity
+import com.example.data.local.EventLogEntity
 import com.example.data.network.ApkDownloadResult
 import com.example.data.network.AppUpdateInfo
 import com.example.data.network.AppUpdateManager
@@ -89,8 +90,45 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val mcpServers: StateFlow<List<McpServerEntity>> = repo.mcpServers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val pendingAppAction: StateFlow<String?> = repo.pendingAppAction
+    fun consumeAppAction() { repo.pendingAppAction.value = null }
+
     val pipelineRuns: StateFlow<List<PipelineRunEntity>> = repo.pipelineRuns
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val eventLog: StateFlow<List<EventLogEntity>> = repo.eventLog
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun setIntervention(value: String) = repo.setIntervention(value)
+
+    val workspaceUrl: StateFlow<String> = repo.workspaceUrl
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+
+    val workspaceToken: StateFlow<String> = repo.workspaceToken
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+
+    private val _isTestingWorkspace = MutableStateFlow(false)
+    val isTestingWorkspace: StateFlow<Boolean> = _isTestingWorkspace.asStateFlow()
+
+    private val _workspaceTestResult = MutableStateFlow<String?>(null)
+    val workspaceTestResult: StateFlow<String?> = _workspaceTestResult.asStateFlow()
+
+    fun saveWorkspaceConfig(url: String, token: String) {
+        viewModelScope.launch {
+            repo.saveWorkspaceConfig(url, token)
+            _snackbarMessage.value = "Workspace settings saved on this device."
+        }
+    }
+
+    fun testWorkspaceConnection(url: String, token: String) {
+        if (_isTestingWorkspace.value) return
+        _isTestingWorkspace.value = true
+        _workspaceTestResult.value = null
+        viewModelScope.launch {
+            _workspaceTestResult.value = repo.testWorkspaceConnection(url, token)
+            _isTestingWorkspace.value = false
+        }
+    }
 
     val activeThreadId: StateFlow<String?> = repo.activeThreadId
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -206,9 +244,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && attachmentName.isNullOrBlank()) return
-        if (_isSendingMessage.value) return
+        // Parallel chats: a run in one chat does not block another.
+        // Same-chat message while running = steer (stop/cancel words stop it).
+        if (_isSendingMessage.value) {
+            val low = trimmed.lowercase()
+            if (low in listOf("stop", "cancel", "ruko", "band karo")) { stopCurrentRun(); return }
+            repo.setIntervention("steer:$trimmed"); _snackbarMessage.value = "Steering current run…"; return
+        }
 
-        viewModelScope.launch {
+        sendJob = viewModelScope.launch {
             _isSendingMessage.value = true
             var resolvedThreadId: String? = null
             var resolvedAgent: AgentEntity? = null
@@ -244,6 +288,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    private var sendJob: Job? = null
+    fun stopCurrentRun() {
+        repo.setIntervention("cancel")
+        sendJob?.cancel()
+        _isSendingMessage.value = false
+        _snackbarMessage.value = "Stopped."
+    }
+    fun steerCurrentRun(text: String) { repo.setIntervention("steer:$text") }
 
     fun testAgent(agent: AgentEntity) {
         if (_testingAgentIds.value.contains(agent.id)) return
@@ -320,6 +373,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectEffortForAgent(agentId: String, effort: String) {
+        viewModelScope.launch { repo.selectEffortForAgent(agentId, effort) }
+    }
+
     fun selectModelForAgent(agentId: String, modelId: String) {
         viewModelScope.launch {
             repo.selectModelForAgent(agentId, modelId)
@@ -339,6 +396,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.toggleModelPinned(agentId, modelId, pinned)
         }
+    }
+
+    fun selectAgentModel(agent: AgentEntity, modelId: String, effort: String? = null) {
+        viewModelScope.launch { repo.selectAgentModel(agent, modelId, effort) }
+    }
+
+    fun toggleModelInPicker(entry: ModelEntryEntity) {
+        viewModelScope.launch { repo.toggleModelInPicker(entry) }
+    }
+
+    fun persistAgentDraft(agent: AgentEntity) {
+        viewModelScope.launch { repo.saveAgent(agent) }
     }
 
     fun saveAgentConfig(agent: AgentEntity) {
